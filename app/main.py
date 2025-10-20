@@ -1,11 +1,17 @@
 # app/main.py
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, status, Response
 from sqlalchemy.orm import Session
-from sqlalchemy import select, update, delete
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
 from .database import engine, SessionLocal
-from .models import Base, UserDB
-from .schemas import UserCreate, UserRead
+from .models import Base, UserDB, CourseDB, ProjectDB
+from .schemas import (
+    UserCreate, UserRead,
+    CourseCreate, CourseRead,
+    ProjectCreate, ProjectRead,
+    ProjectReadWithOwner, ProjectCreateForUser, UserPartialUpdate
+)
 
 app = FastAPI()
 Base.metadata.create_all(bind=engine)
@@ -16,12 +22,95 @@ def get_db():
         yield db
     finally:
         db.close()
-        print("closed")
+
+def commit_or_rollback(db: Session, error_msg: str):
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=error_msg)
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+#Courses
+@app.post("/api/courses", response_model=CourseRead, status_code=201, summary="You could add details")
+def create_course(course: CourseCreate, db: Session = Depends(get_db)):
+    db_course = CourseDB(**course.model_dump())
+    db.add(db_course)
+    commit_or_rollback(db, "Course already exists")
+    db.refresh(db_course)
+    return db_course
+
+@app.get("/api/courses", response_model=list[CourseRead])
+def list_courses(limit: int = 10, offset: int = 0, db: Session = Depends(get_db)):
+    stmt = select(CourseDB).order_by(CourseDB.id).limit(limit).offset(offset)
+    return db.execute(stmt).scalars().all()
+
+#Projects
+@app.post("/api/projects", response_model=ProjectRead, status_code=201)
+def create_project(project: ProjectCreate, db: Session = Depends(get_db)):
+    user = db.get(UserDB, project.owner_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    proj = ProjectDB(
+        name=project.name,
+        description=project.description,
+        owner_id=project.owner_id,
+    )
+    db.add(proj)
+    commit_or_rollback(db, "Project creation failed")
+    db.refresh(proj)
+    return proj
+
+@app.get("/api/projects", response_model=list[ProjectRead])
+def list_projects(db: Session = Depends(get_db)):
+    stmt = select(ProjectDB).order_by(ProjectDB.id)
+    return db.execute(stmt).scalars().all()
+
+@app.get("/api/projects/{project_id}", response_model=ProjectReadWithOwner)
+def get_project_with_owner(project_id: int, db: Session = Depends(get_db)):
+    stmt = select(ProjectDB).where(ProjectDB.id == project_id).options(selectinload(ProjectDB.owner))
+    proj = db.execute(stmt).scalar_one_or_none()
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return proj
+
+#Nested Routes
+@app.get("/api/users/{user_id}/projects", response_model=list[ProjectRead])
+def get_user_projects(user_id: int, db: Session = Depends(get_db)):
+    stmt = select(ProjectDB).where(ProjectDB.owner_id == user_id)
+    #space it out for debugging
+    result = db.execute(stmt)
+    rows = result.scalars().all()
+    return rows
+    #return db.execute(stmt).scalars().all()
+
+@app.post("/api/users/{user_id}/projects", response_model=ProjectRead, status_code=201)
+def create_user_project(user_id: int, project: ProjectCreateForUser, db: Session =
+    Depends(get_db)):
+    user = db.get(UserDB, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    proj = ProjectDB(
+        name=project.name,
+        description=project.description, # <-- set it
+        owner_id=user_id
+    )
+    db.add(proj)
+    commit_or_rollback(db, "Project creation failed")
+    db.refresh(proj)
+    return proj
 
 @app.get("/api/users", response_model=list[UserRead])
 def list_users(db: Session = Depends(get_db)):
     stmt = select(UserDB).order_by(UserDB.id)
-    return list(db.execute(stmt).scalars())
+    #Useful for debugging
+    result = db.execute(stmt)
+    users = result.scalars().all()
+    return users
+    #return list(db.execute(stmt).scalars())
 
 @app.get("/api/users/{user_id}", response_model=UserRead)
 def get_user(user_id: int, db: Session = Depends(get_db)):
@@ -42,24 +131,41 @@ def add_user(payload: UserCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="User already exists")
     return user
 
-@app.put("/api/users/{user_id}", status_code=status.HTTP_200_OK)
-def edit_user(user_id: int, payload: UserCreate, Session = Depends(get_db)):
-    user = UserDB(**payload.model_dump())
-    stmt = update(user).where(user.user_id == user_id)
-    try:
-        db.commit()
-        db.refresh(user)
-    except :
-        db.rollback()
-        raise HTTPException(status_code=404, detail="User does not exist")
-    return user
+# DELETE a user (triggers ORM cascade -> deletes their projects too)
+@app.delete("/api/users/{user_id}", status_code=204)
+def delete_user(user_id: int, db: Session = Depends(get_db)) -> Response:
+    user = db.get(UserDB, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    db.delete(user) # <-- triggers cascade="all, delete-orphan" on projects
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-@app.delete("/api/delete/users/{user_id}", status_code=204)
-def delete_user(user_id: int):
-    stmt = delete(UserDB).where(UserDB.user_id == user_id)
+@app.put("/api/users/{user_id}", response_model=UserRead)
+def full_edit_user(user_id: int, payload: UserRead, db: Session = Depends(get_db)):
+    payload_data = UserDB(**payload.model_dump())
     try:
+        stmt = update(UserDB).where(UserDB.id == user_id).values(id=payload_data.id, name=payload_data.name, age=payload_data.age, email=payload_data.email, student_id=payload_data.student_id)
+        db.execute(stmt)
         db.commit()
-        db.refresh(user)
-    except:
+    except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=404, detail="User does not exist")
+        raise HTTPException(status_code=404, detail="User not found")
+    return payload_data
+
+@app.patch("/api/users/{user_id}", response_model=UserRead)
+def partial_edit_user(user_id: int, payload: UserPartialUpdate, db: Session = Depends(get_db)):
+    payload_data = UserDB(**payload.model_dump())
+    try:
+        if payload.name != None:
+            db.execute(update(UserDB).where(UserDB.id == user_id).values(name=payload_data.name))
+        if payload.email != None:
+            db.execute(update(UserDB).where(UserDB.id == user_id).values(email=payload_data.email))
+        if payload.age != None:
+            db.execute(update(UserDB).where(UserDB.id == user_id).values(name=payload_data.age))
+        if payload.student_id != None:
+            db.execute(update(UserDB).where(UserDB.id == user_id).values(name=payload_data.student_id))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="User not found")
