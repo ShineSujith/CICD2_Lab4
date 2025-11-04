@@ -7,7 +7,7 @@ from sqlalchemy.orm import selectinload
 from .database import engine, SessionLocal
 from .models import Base, UserDB, CourseDB, ProjectDB
 from .schemas import (
-    UserCreate, UserRead,
+    ProjectPartialUpdate, UserCreate, UserRead,
     CourseCreate, CourseRead,
     ProjectCreate, ProjectRead,
     ProjectReadWithOwner, ProjectCreateForUser, UserPartialUpdate
@@ -76,6 +76,37 @@ def get_project_with_owner(project_id: int, db: Session = Depends(get_db)):
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     return proj
+
+@app.put("/api/projects/{project_id}", response_model=ProjectRead)
+def full_edit_project(project_id: int, payload: ProjectRead, db: Session = Depends(get_db)):
+    payload_data = ProjectDB(**payload.model_dump())
+    try:
+        stmt = update(ProjectDB).where(ProjectDB.id == project_id).values(id=payload_data.id, name=payload_data.name, description=payload_data.description, owner_id=payload_data.owner_id)
+        db.execute(stmt)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Project not found")
+    return payload_data
+
+@app.patch("/api/projects/{project_id}", response_model=ProjectRead, status_code=status.HTTP_200_OK)
+def patch_project(project_id: int, payload: ProjectPartialUpdate, db: Session = Depends(get_db)):
+    db_project = db.query(ProjectDB).filter(ProjectDB.id == project_id).first()
+    if not db_project:
+        raise HTTPException(status_code=404, detail="Item not found")
+ 
+    # Update only the fields provided
+    update_data = payload.model_dump(exclude_unset=True)
+    for key, value in update_data.items():
+        setattr(db_project, key, value)
+
+    try:
+        db.add(db_project)
+        db.commit()
+        db.refresh(db_project)
+    except IntegrityError:
+        db.rollback()
+    return db_project
 
 #Nested Routes
 @app.get("/api/users/{user_id}/projects", response_model=list[ProjectRead])
@@ -153,19 +184,21 @@ def full_edit_user(user_id: int, payload: UserRead, db: Session = Depends(get_db
         raise HTTPException(status_code=404, detail="User not found")
     return payload_data
 
-@app.patch("/api/users/{user_id}", response_model=UserRead)
-def partial_edit_user(user_id: int, payload: UserPartialUpdate, db: Session = Depends(get_db)):
-    payload_data = UserDB(**payload.model_dump())
+@app.patch("/api/users/{user_id}", response_model=UserRead, status_code=status.HTTP_200_OK)
+def patch_user(user_id: int, payload: UserPartialUpdate, db: Session = Depends(get_db)):
+    db_user = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+ 
+    # Update only the fields provided
+    update_data = payload.model_dump(exclude_unset=True)
+    for key, value in update_data.items():
+        setattr(db_user, key, value)
+
     try:
-        if payload.name != None:
-            db.execute(update(UserDB).where(UserDB.id == user_id).values(name=payload_data.name))
-        if payload.email != None:
-            db.execute(update(UserDB).where(UserDB.id == user_id).values(email=payload_data.email))
-        if payload.age != None:
-            db.execute(update(UserDB).where(UserDB.id == user_id).values(name=payload_data.age))
-        if payload.student_id != None:
-            db.execute(update(UserDB).where(UserDB.id == user_id).values(name=payload_data.student_id))
+        db.add(db_user)
         db.commit()
+        db.refresh(db_user)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=404, detail="User not found")
+    return db_user
