@@ -29,6 +29,7 @@ class UserRead(BaseModel):
     student_id: StudentIdStr
 
 class UserPartialUpdate(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     name: Optional[NameStr] = None
     email: Optional[EmailStr] = None
     age: Optional[AgeInt] = None
@@ -41,6 +42,12 @@ class ProjectRead(BaseModel):
     name: ProjectNameStr
     description: Optional[DescStr] = None
     owner_id: int
+
+class ProjectPartialUpdate(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    name: Optional[ProjectNameStr] = None
+    description: Optional[DescStr] = None
+    owner_id: Optional[int] = None
 
 class UserReadWithProjects(UserRead):
     projects: List[ProjectRead] = []
